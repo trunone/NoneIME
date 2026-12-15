@@ -29,5 +29,9 @@ windows = { version = "0.62", default-features = false, features = [
 [dependencies]
 imekit = "0.2.3"
 
+[[bin]]
+name = "noneime"
+path = "src/main.rs"
+
 [build-dependencies]
 embed-resource = "3.0"
