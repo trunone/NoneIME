@@ -40,13 +40,13 @@ cargo build --bin noneime
 ./install.ps1
 ```
 
-可用 `-Configuration Release -Platform x64` 或 `-Platform Win32` 指定其他版本；若要註冊其他位置的 DLL，請使用 `-DllPath`。移除時請使用對應的參數：
+可用 `-Configuration Release -Platform x64` 或 `-Platform Win32` 指定其他版本；`-DllPath` 可指定要安裝的 DLL 檔案。安裝時會將 DLL 與 `NoneIME.ini` 複製到 `C:\Program Files\NoneIME\` 並註冊該位置的 DLL（Windows 應用程式容器可讀取的位置，Start 功能表、搜尋、設定等現代應用程式才能載入此 TSF 服務；若舊 DLL 正被使用中，會改以帶雜湊檔名的版本並存）。移除時請使用對應的參數：
 
 ```powershell
 ./uninstall.ps1
 ```
 
-腳本只註冊或取消註冊 TSF/COM 元件，不會複製或刪除建置檔案。若 Windows 拒絕註冊，請以系統管理員身分執行 PowerShell。安裝後，請到 Windows 的語言與鍵盤設定啟用 None IME。
+`uninstall.ps1` 會取消 TSF/COM 註冊，並刪除安裝在 `C:\Program Files\NoneIME\` 下的檔案。若 Windows 拒絕註冊，請以系統管理員身分執行 PowerShell。安裝後，請到 Windows 的語言與鍵盤設定啟用 None IME。
 
 ## 字典資料與檢索演算法
 

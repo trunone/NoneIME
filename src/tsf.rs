@@ -9,8 +9,8 @@ mod win32_tsf {
     use windows::Win32::Foundation::*;
     use windows::Win32::System::Com::*;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyboardLayout, GetKeyboardState, GetKeyState, MapVirtualKeyW, ToUnicodeEx, VK_CONTROL,
-        VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, MAPVK_VK_TO_VSC,
+        GetFocus, GetKeyboardLayout, GetKeyboardState, GetKeyState, MapVirtualKeyW, ToUnicodeEx,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, MAPVK_VK_TO_VSC,
     };
     use windows::Win32::UI::TextServices::*;
     use windows_core::{implement, Interface, IUnknownImpl, Ref, Result, BOOL, GUID};
@@ -573,10 +573,22 @@ mod win32_tsf {
 
     unsafe fn update_target_from_selection(context: &ITfContext, ec: u32, range: &ITfRange) {
         if let Ok(view) = context.GetActiveView() {
+            // Per Microsoft TSF IME requirements, the candidate window must be owned
+            // by the document window (GetWnd), falling back to the focused window.
+            let owner = view
+                .GetWnd()
+                .ok()
+                .filter(|h| !h.0.is_null())
+                .unwrap_or_else(|| GetFocus());
             let mut rc = RECT::default();
             let mut clipped = BOOL(0);
-            if view.GetTextExt(ec, range, &mut rc, &mut clipped).is_ok() {
-                CandidateWindow::set_target_position(rc.left, rc.top, rc.bottom, clipped.as_bool());
+            let hr = view.GetTextExt(ec, range, &mut rc, &mut clipped);
+            if hr.is_ok() {
+                // Some hosts (e.g. Win11 XAML islands such as the File Explorer
+                // address bar) report clipped=TRUE with a usable caret rect. Do not
+                // hide the candidate window for that; show it at the returned rect
+                // (clamped to the monitor work area later).
+                CandidateWindow::set_target_position(rc.left, rc.top, rc.bottom, owner.0);
             }
         }
     }
