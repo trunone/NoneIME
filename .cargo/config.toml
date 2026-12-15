@@ -1,0 +1,7 @@
+# Link the C runtime statically so NoneIME.dll loads on a clean Windows install
+# without the Microsoft Visual C++ Redistributable (VCRUNTIME140.dll).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.i686-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
