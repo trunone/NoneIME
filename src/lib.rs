@@ -6,3 +6,4 @@ pub mod config;
 pub mod dictionary;
 pub mod key_handler;
 pub mod composition;
+pub mod imekit_engine;
