@@ -53,9 +53,37 @@ else {
     $regsvr32Path = Join-Path $env:WINDIR 'System32\regsvr32.exe'
 }
 
-& $regsvr32Path $DllPath
-if ($LASTEXITCODE -ne 0) {
-    throw "IME registration failed with exit code $LASTEXITCODE. Try running PowerShell as administrator."
+# Install under Program Files so Windows app container processes (Start menu,
+# search, Settings, packaged apps) are allowed to load the TSF text service DLL.
+$installDir = Join-Path $env:ProgramFiles 'NoneIME'
+if (-not (Test-Path -LiteralPath $installDir -PathType Container)) {
+    New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 }
 
-Write-Output "Installed None IME from $DllPath"
+$sourceDir = Split-Path -Path $DllPath -Parent
+$sourceIni = Join-Path $sourceDir 'NoneIME.ini'
+if (-not (Test-Path -LiteralPath $sourceIni -PathType Leaf)) {
+    $sourceIni = Join-Path $PSScriptRoot 'NoneIME.ini'
+}
+
+$targetDll = Join-Path $installDir 'NoneIME.dll'
+try {
+    Copy-Item -LiteralPath $DllPath -Destination $targetDll -Force -ErrorAction Stop
+}
+catch {
+    # The installed DLL is currently loaded by running processes; keep it in place
+    # and register a versioned copy alongside it instead.
+    $hash = (Get-FileHash -LiteralPath $DllPath -Algorithm SHA256).Hash.Substring(0, 8).ToLowerInvariant()
+    $targetDll = Join-Path $installDir "NoneIME-$hash.dll"
+    Copy-Item -LiteralPath $DllPath -Destination $targetDll -Force
+}
+if (Test-Path -LiteralPath $sourceIni -PathType Leaf) {
+    Copy-Item -LiteralPath $sourceIni -Destination (Join-Path $installDir 'NoneIME.ini') -Force
+}
+
+$regProcess = Start-Process -FilePath $regsvr32Path -ArgumentList '/s', "`"$targetDll`"" -Wait -PassThru
+if ($regProcess.ExitCode -ne 0) {
+    throw "IME registration failed with exit code $($regProcess.ExitCode). Try running PowerShell as administrator."
+}
+
+Write-Output "Installed None IME to $targetDll"

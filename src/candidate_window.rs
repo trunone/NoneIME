@@ -17,6 +17,7 @@ mod win32 {
     };
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::Graphics::GdiPlus::*;
+    use windows::Win32::UI::Accessibility::NotifyWinEvent;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -45,7 +46,7 @@ mod win32 {
     thread_local! {
         static CANDIDATE_WINDOW_HWND: Cell<*mut c_void> = const { Cell::new(std::ptr::null_mut()) };
         static TARGET: Cell<Option<Target>> = const { Cell::new(None) };
-        static TARGET_CLIPPED: Cell<bool> = const { Cell::new(false) };
+        static IS_SHOWN: Cell<bool> = const { Cell::new(false) };
         static LAYOUT: Cell<LayoutCache> = const { Cell::new(LayoutCache::EMPTY) };
         static HOVER_TARGET: Cell<i32> = const { Cell::new(NONE_TARGET) };
         static WINDOW_POS: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
@@ -60,7 +61,16 @@ mod win32 {
         left: i32,
         top: i32,
         bottom: i32,
+        /// HWND of the focused application window that owns the candidate window.
+        owner: *mut c_void,
     }
+
+    // IME light-dismiss / accessibility window events (winuser.h)
+    const EVENT_OBJECT_IME_SHOW: u32 = 0x8005;
+    const EVENT_OBJECT_IME_HIDE: u32 = 0x8006;
+    const EVENT_OBJECT_IME_CHANGE: u32 = 0x8007;
+    const OBJID_CLIENT_ID: i32 = -4;
+    const CHILDID_SELF_ID: i32 = 0;
 
     #[derive(Clone, Copy)]
     struct Metrics {
@@ -225,6 +235,14 @@ mod win32 {
                 return Some(HWND(existing));
             }
 
+            // Owned by the currently focused application window (TSF requirement for
+            // displaying over Windows apps / immersive hosts).
+            let owner = TARGET
+                .with(|cell| cell.get())
+                .map(|t| t.owner)
+                .filter(|o| !o.is_null())
+                .map(HWND);
+
             unsafe {
                 let hwnd = CreateWindowExW(
                     WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
@@ -235,7 +253,7 @@ mod win32 {
                     0,
                     1,
                     1,
-                    None,
+                    owner,
                     None,
                     Some(crate::dll_instance()),
                     None,
@@ -253,18 +271,30 @@ mod win32 {
             None
         }
 
-        pub fn set_target_position(left: i32, top: i32, bottom: i32, clipped: bool) {
-            TARGET.with(|cell| cell.set(Some(Target { left, top, bottom })));
-            TARGET_CLIPPED.with(|cell| cell.set(clipped));
-        }
-
-        pub fn is_target_clipped() -> bool {
-            TARGET_CLIPPED.with(|cell| cell.get())
+        pub fn set_target_position(left: i32, top: i32, bottom: i32, owner: *mut c_void) {
+            TARGET.with(|cell| {
+                cell.set(Some(Target {
+                    left,
+                    top,
+                    bottom,
+                    owner,
+                }))
+            });
         }
 
         pub fn hide() {
             let hwnd_ptr = CANDIDATE_WINDOW_HWND.with(|cell| cell.get());
             HOVER_TARGET.with(|cell| cell.set(NONE_TARGET));
+            if IS_SHOWN.replace(false) && !hwnd_ptr.is_null() {
+                unsafe {
+                    NotifyWinEvent(
+                        EVENT_OBJECT_IME_HIDE,
+                        HWND(hwnd_ptr),
+                        OBJID_CLIENT_ID,
+                        CHILDID_SELF_ID,
+                    );
+                }
+            }
             if !hwnd_ptr.is_null() {
                 unsafe {
                     let hwnd = HWND(hwnd_ptr);
@@ -277,10 +307,7 @@ mod win32 {
 
         pub fn update_and_show(engine: &CompositionEngine) {
             let cfg = get_config();
-            if cfg.hide_candidate_window
-                || !engine.has_candidates()
-                || Self::is_target_clipped()
-            {
+            if cfg.hide_candidate_window || !engine.has_candidates() {
                 Self::hide();
                 return;
             }
@@ -302,6 +329,7 @@ mod win32 {
                 left: 100,
                 top: 100,
                 bottom: 120,
+                owner: std::ptr::null_mut(),
             });
             let gap = (2.0 * computed.metrics.scale).round().max(2.0) as i32;
 
@@ -349,16 +377,36 @@ mod win32 {
             HOVER_TARGET.with(|cell| cell.set(NONE_TARGET));
             render(hwnd, &cfg, engine, &computed, NONE_TARGET, win_pos);
             unsafe {
+                // Keep the candidate window owned by the focused application window
+                // (GetWnd / GetFocus) so it stays above that app's window band.
+                let owner = target.owner;
+                if !owner.is_null()
+                    && owner != hwnd.0
+                    && GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != owner as isize
+                {
+                    SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner as isize);
+                }
                 // Re-assert topmost z-order every time the window is shown; otherwise
                 // after a hide/show cycle another topmost app window can cover it.
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    win_pos.0,
+                    win_pos.1,
+                    computed.card_w + 2 * computed.pad_x,
+                    computed.card_h + computed.pad_top + computed.pad_bottom,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let was_shown = IS_SHOWN.replace(true);
+                NotifyWinEvent(
+                    if was_shown {
+                        EVENT_OBJECT_IME_CHANGE
+                    } else {
+                        EVENT_OBJECT_IME_SHOW
+                    },
+                    hwnd,
+                    OBJID_CLIENT_ID,
+                    CHILDID_SELF_ID,
                 );
             }
         }
@@ -1098,7 +1146,7 @@ mod win32 {
         }
         let hwnd = HWND(hwnd_ptr);
         let cfg = get_config();
-        if cfg.hide_candidate_window || CandidateWindow::is_target_clipped() {
+        if cfg.hide_candidate_window {
             return;
         }
         if let Some(engine) = crate::tsf::get_active_composition_engine() {
@@ -1204,6 +1252,12 @@ pub struct CandidateWindow;
 #[cfg(not(windows))]
 impl CandidateWindow {
     pub fn hide() {}
-    pub fn set_target_position(_left: i32, _top: i32, _bottom: i32, _clipped: bool) {}
+    pub fn set_target_position(
+        _left: i32,
+        _top: i32,
+        _bottom: i32,
+        _owner: *mut std::ffi::c_void,
+    ) {
+    }
     pub fn update_and_show(_engine: &crate::composition::CompositionEngine) {}
 }
