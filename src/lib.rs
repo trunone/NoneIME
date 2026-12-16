@@ -11,6 +11,8 @@ pub mod key_handler;
 #[cfg(windows)]
 pub mod candidate_window;
 #[cfg(windows)]
+pub mod lang_bar;
+#[cfg(windows)]
 pub mod register;
 #[cfg(windows)]
 pub mod tsf;

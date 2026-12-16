@@ -7,7 +7,7 @@ None IME 是一款以 Rust 語言重寫的 Windows 繁體中文嘸蝦米輸入�
 ## 功能
 
 - 依嘸蝦米字根查字、選字
-- 支援 Windows TSF 組字、候選字視窗、語言列及輸入模式切換
+- 支援 Windows TSF 組字、候選字視窗、語言列及輸入模式切換；Windows 11 工作列輸入指示器會顯示目前模式圖示（中／英），按 Shift 或點選圖示即可切換
 - 整合 [imekit](https://docs.rs/imekit/latest/imekit/) 支援跨平台 IME（Wayland / X11 / Windows）輸入服務引擎與執行檔 (`noneime`)
 - 全 Rust 現代化重構，記憶體安全與極小程式庫佔用
 
