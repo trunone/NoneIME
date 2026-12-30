@@ -15,6 +15,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check terminology
+        shell: powershell
+        run: |
+          $term = 'bos' + 'hiamy'
+          $zh = -join ([char[]](0x5650, 0x8766, 0x7C73))
+          $hits = git grep -n -i -I -e $term -e $zh -- .
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Forbidden terminology found:"
+            $hits
+            exit 1
+          }
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

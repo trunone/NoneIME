@@ -1,4 +1,4 @@
-// None IME key mappings and IME keystroke handler
+// None IME key mappings and keystroke handler
 
 /// Maximum number of root characters accepted in one composition.
 pub const MAX_COMPOSITION_LEN: usize = 5;
