@@ -9,7 +9,7 @@ mod win32_lang_bar {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use windows::core::{implement, Interface, Ref, Result, BOOL, BSTR, GUID, PCWSTR};
+    use windows::core::{implement, Interface, Ref, Result, BOOL, BSTR, GUID, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{E_INVALIDARG, POINT, RECT};
     use windows::Win32::UI::TextServices::*;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -25,6 +25,10 @@ mod win32_lang_bar {
     const IDI_IME_MODE_OFF: u16 = 22; // 英
 
     pub type SinkSlot = Rc<RefCell<Option<ITfLangBarItemSink>>>;
+
+    // Standard COM connection-point errors (not exposed by the windows crate).
+    const CONNECT_E_ADVISELIMIT: HRESULT = HRESULT(0x80040201u32 as i32);
+    const CONNECT_E_NOCONNECTION: HRESULT = HRESULT(0x80040200u32 as i32);
 
     #[implement(ITfLangBarItemButton, ITfSource)]
     pub struct LangBarButton {
@@ -44,7 +48,10 @@ mod win32_lang_bar {
     }
 
     pub fn notify_mode_changed(sink_slot: &SinkSlot) {
-        if let Some(sink) = sink_slot.borrow().as_ref() {
+        // Clone the sink out of the cell before calling into TSF so a re-entrant
+        // AdviseSink/UnadviseSink during OnUpdate cannot cause a RefCell panic.
+        let sink = sink_slot.borrow().clone();
+        if let Some(sink) = sink {
             let flags = TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP | TF_LBI_STATUS;
             unsafe {
                 let _ = sink.OnUpdate(flags);
@@ -98,6 +105,8 @@ mod win32_lang_bar {
     }
 
     impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
+        // TSF invokes language-bar callbacks on the TIP thread, which is also where
+        // the thread-local ACTIVE_SERVICE is registered in ActivateEx.
         fn OnClick(&self, click: TfLBIClick, _pt: &POINT, _prcarea: *const RECT) -> Result<()> {
             if click == TF_LBI_CLK_LEFT {
                 crate::tsf::toggle_mode_from_lang_bar(&self.engine, &self.sink_slot);
@@ -156,15 +165,24 @@ mod win32_lang_bar {
                 }
             }
             let sink: ITfLangBarItemSink = punk.ok()?.cast()?;
-            *self.sink_slot.borrow_mut() = Some(sink);
+            let mut slot = self.sink_slot.borrow_mut();
+            if slot.is_some() {
+                return Err(windows_core::Error::from_hresult(CONNECT_E_ADVISELIMIT));
+            }
+            *slot = Some(sink);
+            drop(slot);
             let cookie = self.cookie.get().wrapping_add(1).max(1);
             self.cookie.set(cookie);
             Ok(cookie)
         }
 
         fn UnadviseSink(&self, dwcookie: u32) -> Result<()> {
-            if dwcookie == self.cookie.get() {
-                *self.sink_slot.borrow_mut() = None;
+            if dwcookie == 0 || dwcookie != self.cookie.get() {
+                return Err(windows_core::Error::from_hresult(CONNECT_E_NOCONNECTION));
+            }
+            let mut slot = self.sink_slot.borrow_mut();
+            if slot.take().is_none() {
+                return Err(windows_core::Error::from_hresult(CONNECT_E_NOCONNECTION));
             }
             Ok(())
         }

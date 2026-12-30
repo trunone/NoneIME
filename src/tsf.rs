@@ -8,13 +8,14 @@ mod win32_tsf {
     use std::sync::atomic::{AtomicI32, Ordering};
     use windows::Win32::Foundation::*;
     use windows::Win32::System::Com::*;
+    use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
     use windows::Win32::System::Variant::{VARIANT, VT_I4};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetFocus, GetKeyboardLayout, GetKeyboardState, GetKeyState, MapVirtualKeyW, ToUnicodeEx,
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, MAPVK_VK_TO_VSC,
     };
     use windows::Win32::UI::TextServices::*;
-    use windows_core::{implement, Interface, IUnknownImpl, Ref, Result, BOOL, GUID};
+    use windows_core::{implement, Interface, IUnknownImpl, PCWSTR, Ref, Result, BOOL, GUID};
 
     use crate::candidate_window::CandidateWindow;
     use crate::composition::{CompositionEngine, CompositionResult};
@@ -102,29 +103,53 @@ mod win32_tsf {
         }
     }
 
-    /// Publish the current input mode in the TSF conversion-mode compartment.
-    fn update_conversion_compartment(tm: &ITfThreadMgr, tid: u32, chinese: bool) {
+    /// Write a diagnostic message to the debugger output when one is attached.
+    fn debug_log(msg: &str) {
+        let wide: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
-            if let Ok(mgr) = tm.cast::<ITfCompartmentMgr>() {
-                if let Ok(compartment) =
-                    mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)
-                {
-                    let mut variant = VARIANT::default();
-                    let inner = &mut *variant.Anonymous.Anonymous;
-                    inner.vt = VT_I4;
-                    inner.Anonymous.lVal = if chinese {
-                        TF_CONVERSIONMODE_NATIVE as i32
-                    } else {
-                        TF_CONVERSIONMODE_ALPHANUMERIC as i32
-                    };
-                    let _ = compartment.SetValue(tid, &variant);
+            OutputDebugStringW(PCWSTR(wide.as_ptr()));
+        }
+    }
+
+    /// Publish the current input mode in the TSF conversion-mode compartment.
+    /// Returns false if the compartment could not be updated.
+    fn update_conversion_compartment(tm: &ITfThreadMgr, tid: u32, chinese: bool) -> bool {
+        unsafe {
+            let mgr = match tm.cast::<ITfCompartmentMgr>() {
+                Ok(mgr) => mgr,
+                Err(e) => {
+                    debug_log(&format!("NoneIME: ITfCompartmentMgr unavailable: {e}"));
+                    return false;
+                }
+            };
+            let compartment =
+                match mgr.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) {
+                    Ok(compartment) => compartment,
+                    Err(e) => {
+                        debug_log(&format!("NoneIME: GetCompartment(conversion) failed: {e}"));
+                        return false;
+                    }
+                };
+            let mut variant = VARIANT::default();
+            let inner = &mut *variant.Anonymous.Anonymous;
+            inner.vt = VT_I4;
+            inner.Anonymous.lVal = if chinese {
+                TF_CONVERSIONMODE_NATIVE as i32
+            } else {
+                TF_CONVERSIONMODE_ALPHANUMERIC as i32
+            };
+            match compartment.SetValue(tid, &variant) {
+                Ok(()) => true,
+                Err(e) => {
+                    debug_log(&format!("NoneIME: SetValue(conversion) failed: {e}"));
+                    false
                 }
             }
         }
     }
 
     /// Shared mode-toggle path used by the Shift preserved key and the
-    /// taskbar Input Indicator icon click.
+    /// taskbar Input Indicator icon click. Returns true when the mode changed.
     #[allow(clippy::too_many_arguments)]
     fn toggle_mode_core(
         context: Option<ITfContext>,
@@ -134,7 +159,8 @@ mod win32_tsf {
         composition: &Rc<RefCell<Option<ITfComposition>>>,
         processor: &ITfTextInputProcessor,
         sink_slot: &SinkSlot,
-    ) {
+    ) -> bool {
+        let previous = engine.borrow().clone();
         let chinese = {
             let mut e = engine.borrow_mut();
             e.ime_mode_chinese = !e.ime_mode_chinese;
@@ -157,22 +183,30 @@ mod win32_tsf {
                 );
                 let ok = session.ok.clone();
                 let edit_session: ITfEditSession = session.into();
-                unsafe {
-                    let _ = ctx.RequestEditSession(
+                let requested = unsafe {
+                    ctx.RequestEditSession(
                         tid,
                         &edit_session,
                         TF_ES_SYNC | TF_ES_READWRITE,
-                    );
-                }
-                if ok.get() {
+                    )
+                };
+                let cleared = matches!(requested, Ok(hr) if hr.is_ok()) && ok.get();
+                if cleared {
                     *composition.borrow_mut() = None;
+                } else {
+                    // Keep the engine and document preedit consistent if cleanup failed.
+                    debug_log("NoneIME: failed to end composition during mode toggle; rolling back");
+                    *engine.borrow_mut() = previous;
+                    return false;
                 }
             }
         }
 
         CandidateWindow::hide();
-        update_conversion_compartment(tm, tid, chinese);
+        // The taskbar icon reflects engine state; compartment sync is best-effort.
+        let _ = update_conversion_compartment(tm, tid, chinese);
         notify_mode_changed(sink_slot);
+        true
     }
 
     /// Toggle mode from the taskbar Input Indicator mode icon click.
@@ -195,7 +229,15 @@ mod win32_tsf {
 
         if let Some((tid, tm, engine_rc, comp_rc, processor, sink)) = service {
             if Rc::ptr_eq(&engine_rc, engine) {
-                toggle_mode_core(None, tid, &tm, &engine_rc, &comp_rc, &processor, &sink);
+                let _ = toggle_mode_core(
+                    None,
+                    tid,
+                    &tm,
+                    &engine_rc,
+                    &comp_rc,
+                    &processor,
+                    &sink,
+                );
                 return;
             }
         }
@@ -420,14 +462,8 @@ mod win32_tsf {
                 }
             }
 
-            // Register the taskbar Input Indicator mode icon (中 / 英).
-            self.setup_lang_bar(tm);
-
-            // Publish the current conversion mode so apps and the input indicator
-            // can query Chinese vs English mode.
-            update_conversion_compartment(tm, tid, self.engine.borrow().ime_mode_chinese);
-
-            // Sync shared service pointer with thread local
+            // Sync shared service pointer with thread local before exposing any
+            // language-bar callbacks that depend on it.
             ACTIVE_SERVICE.with(|cell| {
                 *cell.borrow_mut() = Some(ActiveService {
                     client_id: tid,
@@ -438,6 +474,13 @@ mod win32_tsf {
                     lang_bar_sink: self.lang_bar_sink.clone(),
                 });
             });
+
+            // Register the taskbar Input Indicator mode icon (中 / 英).
+            self.setup_lang_bar(tm);
+
+            // Publish the current conversion mode so apps and the input indicator
+            // can query Chinese vs English mode.
+            let _ = update_conversion_compartment(tm, tid, self.engine.borrow().ime_mode_chinese);
 
             Ok(())
         }
@@ -559,10 +602,10 @@ mod win32_tsf {
                 return Ok(BOOL(0));
             }
 
-            // End any active TSF composition so no stale preedit remains in the document.
+            // Only consume the key when the mode actually changed; if ending the
+            // composition failed the toggle is rolled back.
             let context = pic.ok().ok().cloned();
-            self.toggle_mode(context);
-            Ok(BOOL(1))
+            Ok(BOOL(self.toggle_mode(context) as i32))
         }
     }
 
@@ -601,10 +644,10 @@ mod win32_tsf {
         }
 
         /// Toggle Chinese/English mode and update all related UI/state.
-        fn toggle_mode(&self, context: Option<ITfContext>) {
+        fn toggle_mode(&self, context: Option<ITfContext>) -> bool {
             let tid = *self.client_id.borrow();
             if let Some(tm) = self.thread_mgr.borrow().as_ref() {
-                toggle_mode_core(
+                return toggle_mode_core(
                     context,
                     tid,
                     tm,
@@ -614,6 +657,7 @@ mod win32_tsf {
                     &self.lang_bar_sink,
                 );
             }
+            false
         }
 
         fn update_composition_ui(&self, context: &ITfContext) -> Result<()> {
